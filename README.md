@@ -1,121 +1,115 @@
-<img width="1774" height="887" alt="ChatGPT Image Aug 20, 2026, 02_47_08 PM" src="https://github.com/user-attachments/assets/9f26939c-847f-4445-b819-7af71192ec3f" />
+<img width="1774" height="887" alt="In-Context RAG banner" src="https://github.com/user-attachments/assets/9f26939c-847f-4445-b819-7af71192ec3f" />
 
+# In-Context RAG Backend
 
+**A FastAPI service that answers questions about training feedback by fetching only the relevant database rows and giving them to Gemini in one call.**
 
+Text-to-SQL needs one model call to write the query and another to explain the result, and the query can be wrong. This service picks the rows with plain Python and SQL, so the model only has to read and answer.
 
-# In-Context RAG Bot Backend
+## Features
 
-A high-performance, single-round In-Context Retrieval-Augmented Generation (RAG) chatbot backend built using FastAPI and Google Gemini.
+- **Entity matching.** Finds trainer names and departments in the question and loads only their feedback, up to 150 rows.
+- **Ambiguity check.** If "Arjun" matches two trainers, the prompt tells the model to ask which one, or to compare both.
+- **Skips data it does not need.** Questions such as "how many trainers are there?" use counts only, with no feedback rows.
+- **Follow-up questions.** Pronouns such as "her" are resolved to the last trainer named in the chat history.
+- **Model fallback.** If Gemini returns a quota error, the request retries and then moves to the next model in the list.
+- **Two caches.** Answers are kept for 3 minutes and reference lists for 30 seconds. If the database fails, the last known lists are used.
 
----
-
-## System Architecture & Data Pipelines
+## How it works
 
 ```mermaid
 graph TD
-    A["File Upload Pipeline"] -->|Excel/CSV| B["Node.js Parser"]
-    B -->|Batch Insert| C["MySQL DB"]
-    C -->|Timestamped Records| D["Query Ready"]
-    
-    E["User Question"] -->|Entity Scanner| F["Keyword Matching"]
-    F -->|Dynamic Fetch| C
-    C -->|Up to 150 rows| G["Context Window"]
-    G -->|Markdown Tables| H["Prompt Augmentation"]
-    
-    I["Fallback Models"] -->|gemini-3.1-flash-lite| J["Primary"]
-    I -->|gemini-1.5-flash| K["Backup 1"]
-    I -->|gemini-2.0-flash-lite| L["Backup 2"]
-    I -->|gemini-1.5-pro| M["Backup 3"]
-    
-    H -->|Full Context| N["Gemini API"]
-    J -->|429 Error| K
-    K -->|429 Error| L
-    L -->|429 Error| M
-    N -->|Single Round| O["Final Answer"]
+    Q[Question] --> G{Greeting?}
+    G -->|Yes| A[Fixed reply]
+    G -->|No| P[Resolve pronouns from history]
+    P --> C{Answer cached?}
+    C -->|Yes| A2[Cached answer]
+    C -->|No| E[Match trainers and departments]
+    E --> D[(SQL database)]
+    D --> R[Relevant rows, up to 150]
+    R --> L[Gemini, one call]
+    L -->|Quota error| F[Next model in the list]
+    F --> L
+    L --> A3[Answer]
 ```
 
-### 1. The File Upload Pipeline (How Ingestion Works)
-When an administrator uploads a feedback Excel (`.xlsx` or `.csv`) file in the frontend portal, the following sequence occurs:
-1. **Parsing:** The Node.js server parses the uploaded file sheet records.
-2. **Batch DB Write:** Rows are processed and bulk-inserted into the MySQL `feedback_records` table (linked to a file metadata ID in `upload_sessions`).
-3. **Instant Visibility:** The timestamped feedback records are instantly queryable in MySQL.
+This is the context built for "how is Arjun doing?" on the sample database (shortened):
 
-### 2. The Retrieval & Context Pipeline (How Data Gets to the AI)
-Rather than translating user prompts into SQL commands (which takes 2 LLM rounds and can cause syntax or join errors), this server uses an **In-Context RAG** pipeline:
-1. **Entity Scanner (Python):** When a user asks a question, Python quickly scans the question text against the list of active trainers, courses, and departments.
-   - **TTL Reference Cache:** To prevent database overload, reference lists (trainers, courses, batches) and aggregate counts are cached in-memory with a **30-second TTL**. New entities added to the database are resolved dynamically within 30 seconds without requiring a server restart.
-   - **Disambiguation:** If a token match is ambiguous and maps to multiple trainers (e.g. searching for `"Arjun"` when `"Dr. Arjun"` and `"Arjun D"` both exist), a `[SYSTEM ALERT]` is dynamically injected into the context prompt to instruct the LLM to ask for user clarification or compare the feedback for both while calling out the ambiguity.
-2. **Dynamic Database Fetch & Paths:**
-   - **Metadata-Only Path:** If a query is classified as a general system metadata request (e.g. asking for database counts, active trainers list, course lists, or greetings) and contains no specific trainer or department criteria, feedback row fetching is skipped entirely. Only reference metadata is injected, saving prompt token usage and database load.
-   - **Targeted Entity Fetch:** If keywords match specific trainers or departments, Python queries MySQL *only* for feedback records associated with those entities (up to 150 rows).
-   - **Fallback General Fetch:** If no specific keywords match and the query is not metadata-only (e.g. general feedback questions), it fetches a dynamic context slice of the 30 most recent feedback records.
-3. **Prompt Augmentation:** Python structures the returned database rows, trainer list, course list, and batch codes into Markdown tables and injects them directly into the AI's prompt.
-4. **Single-Round Generation:** Gemini reads the entire prompt context window and writes the final answer in a single round.
+```text
+Total Trainers in Database: 3
+Total Student Feedback Records in Database: 5
 
-### 3. Multi-Model Fallback Chain (How Quota Limits Are Managed)
-Free-tier Gemini API keys have strict rate limits and daily quotas. To solve this, the server implements an automatic fallback cycle:
-* **The Cycle:** The code contains a list of models:
-  ```python
-  _FALLBACK_MODELS = [
-      "gemini-3.1-flash-lite",  # 1st Choice (Primary)
-      "gemini-1.5-flash",       # 2nd Choice (Backup Fast)
-      "gemini-2.0-flash-lite",  # 3rd Choice (Backup 2.0)
-      "gemini-1.5-pro"          # 4th Choice (Premium Backup)
-  ]
-  ```
-* **How it triggers:** If a model returns a `429 RESOURCE_EXHAUSTED` or quota limit error, the server catches the exception, updates the active LLM setting to the next model in the chain, and instantly retries the request.
+STUDENT FEEDBACK RECORDS (dynamic context slice):
+Date: 2026-12-01 | Trainer: Dr. Arjun Rao | Dept: IT | Rating: 3.0 | ... | Comment: Moves too quickly through labs
+Date: 2026-11-18 | Trainer: Arjun D | Dept: Cloud | Rating: 5.0 | ... | Comment: Very engaging sessions
 
----
+[SYSTEM ALERT: The query matched multiple trainers: 'Arjun D' (ID: 3), 'Dr. Arjun Rao' (ID: 2). Please ask the user to clarify ...]
+```
 
-## Context Window Capabilities & Limitations
+## Results
 
-| Model | Context Window Limit | Max Feedback Rows Processable | Latency Profile |
-|---|---|---|---|
-| **gemini-3.1-flash-lite** | **1,000,000 Tokens** | ~10,000 Feedback Rows | ~2.5s (Warm) |
-| **gemini-1.5-flash** | **1,000,000 Tokens** | ~10,000 Feedback Rows | ~2.7s (Warm) |
-| **gemini-1.5-pro** | **2,000,000 Tokens** | ~20,000 Feedback Rows | ~4.5s (Warm) |
+Response times I noted during development, against the earlier version that used text-to-SQL. There is no benchmark script in this repo, so treat them as rough.
 
-### Key Limitations
-1. **Dynamic Slice Limits:** We limit query context to 150 rows for targeted queries and 30 rows for general queries to keep network latency under **3 seconds**. Limits can be adjusted in configuration.
-2. **Context Window vs. Cost:** Although Gemini can hold 1M+ tokens (equivalent to hundreds of files), large context sizes increase token costs and execution times. Dynamic filtering solves this by only fetching relevant records.
+| Request | Earlier version | This version |
+|---|---|---|
+| New question | about 8.7 s | about 2.7 s |
+| Repeated question or greeting | about 8.7 s | about 0.6 s |
 
----
+The 0.6 seconds is deliberate. Instant replies felt artificial in the chat window, so the server waits until at least 600 ms have passed.
 
-## Performance & Latency Breakdown
+## Tech stack
 
-The backend features multiple speed optimizations (local greetings, response cache, and dynamic database slicing context retrieval) coupled with a **600ms minimum psychological latency pacing** to satisfy the "Labor Illusion":
+Python, FastAPI, SQLAlchemy, MySQL or SQLite, Google Gemini through LlamaIndex
 
-| Query Scenario | Average Time | Execution Path | Performance vs. Old System |
-|---|---|---|---|
-| **Greetings / Hello** | **~600ms** | Welcome regex path + 600ms Pacing Delay | **~14x Faster (was ~8.7s)** |
-| **Repeat Queries** | **~600ms** | In-memory Response Cache + 600ms Pacing Delay | **~14x Faster (was ~8.7s)** |
-| **New Database Queries** | **~2.7s** | Dynamic Entity Retrieve + Single LLM round | **~3x Faster (was ~8.7s)** |
-| **Quota Recovery Queries** | **~7.5s - 11s** | Model Fallback Retries (Automatic Recovery) | **Robust (no crash/error)** |
+## How to run
 
-### Psychological Latency Pacing (The Labor Illusion)
-To prevent instantaneous responses (like cache hits or greetings that execute in <1ms) from feeling robotic, fake, or "alien" to the user, the backend enforces a minimum target response time of **600ms**. If database query and LLM processing finish faster than 600ms, the server sleeps for the remaining time to simulate natural pacing.
+You need Python 3.10 or newer and a [Gemini API key](https://aistudio.google.com/apikey).
 
----
+```bash
+git clone https://github.com/Shy4n7/In-Context-RAG.git
+cd In-Context-RAG
+pip install -r requirements.txt
+cp .env.example .env
+```
 
-## Setup & Running
+Add your key to `.env`. To try it without MySQL, delete the `DATABASE_URL` line and create a sample SQLite database:
 
-1. **Install Dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+python create_sample_db.py
+```
 
-2. **Configure Environment:**
-   Create a `.env` file in the root directory (you can copy `.env.example` as a template) and explicitly define the following configuration variables:
-   - `GEMINI_API_KEY`: Your Google Gemini API Key.
-   - `DATABASE_URL`: Connection string for MySQL. Format: `mysql+pymysql://<DB_USER>:<DB_PASSWORD>@<DB_HOST>:<DB_PORT>/<DB_NAME>`
-     - `<DB_USER>`: Database user account username.
-     - `<DB_PASSWORD>`: Database user account password.
-     - `<DB_HOST>`: Database host server address (e.g. `localhost` or remote endpoint).
-     - `<DB_PORT>`: Database port (default `3306`).
-     - `<DB_NAME>`: The database schema name (e.g. `profice_feedback`).
-   - `RAG_PORT`: The API port to run the server on (default `8000`).
+Start the server:
 
-3. **Run the Server:**
-   ```bash
-   python fastapi_rag.py
-   ```
+```bash
+python fastapi_rag.py
+```
+
+Ask a question:
+
+```bash
+curl -X POST http://localhost:8000/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What do students say about Priya Sharma?"}'
+```
+
+Interactive API docs are at `http://localhost:8000/docs`.
+
+To use your own MySQL database, set `DATABASE_URL` and create the tables shown in [`create_sample_db.py`](create_sample_db.py).
+
+## Limitations
+
+- **No access control.** `role` and `trainer_id` only separate cached answers. They do not limit what the model can see, and the API has no login. My [SQL-RAG](https://github.com/Shy4n7/SQL-RAG) project covers database-level access rules.
+- Averages are worked out by the model from the rows it was given, so they can be wrong, especially when more than 150 rows match.
+- Any message that starts with a greeting, such as "hi, how is Priya doing?", gets the fixed greeting reply.
+- The caches live in memory, so they are lost on restart and not shared between workers.
+
+## What I learned
+
+- Retrieval does not always need embeddings. When the data is structured and the entities are known, name matching and a SQL filter are simpler and easier to check.
+- Cutting a model call improved response time more than any other change.
+- Word boundaries matter: without them, the department "IT" matches inside "criticize".
+- Fallback lists go stale. Three of my four models had been shut down, and a missing model is not a quota error, so the chain would have failed exactly when it was needed.
+
+## License
+
+[MIT](LICENSE)
