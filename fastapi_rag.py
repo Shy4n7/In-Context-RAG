@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import datetime
 import re
@@ -309,11 +308,13 @@ _PRONOUN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# Only quota errors move down this list; any other error (such as a retired model) stops the request.
+# Check https://ai.google.dev/gemini-api/docs/deprecations when updating it.
 _FALLBACK_MODELS = [
     "gemini-3.1-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-pro"
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash"
 ]
 
 
@@ -355,7 +356,7 @@ class ChatRequest(BaseModel):
     question: str
     history: list = []
     role: str = "admin"
-    trainer_id: str = None
+    trainer_id: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -462,7 +463,8 @@ def chat_endpoint(req: ChatRequest):
 
         return res_obj
 
-
+    except HTTPException:
+        raise
     except Exception as e:
         print("SQL RAG Execution Error:", str(e))
         raise HTTPException(status_code=500, detail=f"Database Chatbot Error: {str(e)}")

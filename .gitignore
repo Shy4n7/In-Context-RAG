@@ -22,3 +22,9 @@ env/
 # Testing & logs
 logs/
 *.log
+
+# Local sample database
+profice.db
+
+.DS_Store
+.pytest_cache/
