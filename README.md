@@ -49,10 +49,24 @@ Rather than translating user prompts into SQL commands (which takes 2 LLM rounds
    - **Metadata-Only Path:** If a query is classified as a general system metadata request (e.g. asking for database counts, active trainers list, course lists, or greetings) and contains no specific trainer or department criteria, feedback row fetching is skipped entirely. Only reference metadata is injected, saving prompt token usage and database load.
    - **Targeted Entity Fetch:** If keywords match specific trainers or departments, Python queries MySQL *only* for feedback records associated with those entities (up to 150 rows).
    - **Fallback General Fetch:** If no specific keywords match and the query is not metadata-only (e.g. general feedback questions), it fetches a dynamic context slice of the 30 most recent feedback records.
+   - **Unknown Names:** If the question asks about a person who is nowhere in the data, no feedback is loaded and the model is told to say so. This catches capitalised names after phrases like "how is" or "about".
 3. **Prompt Augmentation:** Python structures the returned database rows, trainer list, course list, and batch codes into Markdown tables and injects them directly into the AI's prompt.
 4. **Single-Round Generation:** Gemini reads the entire prompt context window and writes the final answer in a single round.
 
-### 3. Multi-Model Fallback Chain (How Quota Limits Are Managed)
+### 3. Role Limits (Who Can See What)
+Every request carries a `role` and, for trainers, a `trainer_id`:
+
+| Caller | Feedback the model is shown | Student names |
+|---|---|---|
+| `"role": "admin"` | All of it | Yes |
+| `"role": "trainer"` | Only rows with their own `trainer_id` | No |
+| Missing or unknown role, or a trainer without a valid ID | Refused with `403` | No |
+
+- The limit is part of the database query, so the wording of a question can't widen it. The model never receives another trainer's rows, which leaves a prompt injection nothing extra to reveal.
+- A trainer who asks about a colleague gets no rows and is told why.
+- **This API does not log anyone in.** It trusts the role it is sent, so only call it from a server that has already checked who the user is. Don't expose it to browsers directly.
+
+### 4. Multi-Model Fallback Chain (How Quota Limits Are Managed)
 Free-tier Gemini API keys have strict rate limits and daily quotas. To solve this, the server implements an automatic fallback cycle:
 * **The Cycle:** The code contains a list of models:
   ```python
@@ -118,4 +132,10 @@ To prevent instantaneous responses (like cache hits or greetings that execute in
 3. **Run the Server:**
    ```bash
    python fastapi_rag.py
+   ```
+
+4. **Run the Tests** (no API key or MySQL needed):
+   ```bash
+   pip install httpx
+   python -m unittest
    ```
